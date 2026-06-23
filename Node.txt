@@ -1,0 +1,993 @@
+import app from "./app.js";
+import { logger } from "./lib/logger.js";
+import { startBot } from "./bot/index.js";
+
+const rawPort = process.env["PORT"];
+
+if (!rawPort) {
+  throw new Error("PORT environment variable is required but was not provided.");
+}
+
+const port = Number(rawPort);
+
+if (Number.isNaN(port) || port <= 0) {
+  throw new Error(`Invalid PORT value: "${rawPort}"`);
+}
+
+app.listen(port, (err) => {
+  if (err) {
+    logger.error({ err }, "Error listening on port");
+    process.exit(1);
+  }
+  logger.info({ port }, "Server listening");
+});
+
+startBot().catch((err) => {
+  logger.error({ err }, "Bot startup error");
+});
+
+import { db } from "@workspace/db";
+import { playersTable, playerStatsTable, playerInventoryTable } from "@workspace/db";
+import { eq, and, desc, sql } from "drizzle-orm";
+
+export async function getPlayer(guildId: string, userId: string, displayName?: string) {
+  const existing = await db.query.playersTable.findFirst({
+    where: and(eq(playersTable.guildId, guildId), eq(playersTable.userId, userId)),
+  });
+  if (existing) {
+    if (displayName && existing.displayName !== displayName) {
+      await db.update(playersTable)
+        .set({ displayName, updatedAt: new Date() })
+        .where(and(eq(playersTable.guildId, guildId), eq(playersTable.userId, userId)));
+      return { ...existing, displayName };
+    }
+    return existing;
+  }
+  const [created] = await db.insert(playersTable).values({
+    guildId,
+    userId,
+    displayName: displayName ?? "Unknown",
+    points: 100,
+  }).returning();
+  return created!;
+}
+
+export async function addPoints(guildId: string, userId: string, amount: number): Promise<number> {
+  const [updated] = await db.update(playersTable)
+    .set({
+      points: sql`${playersTable.points} + ${amount}`,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(playersTable.guildId, guildId), eq(playersTable.userId, userId)))
+    .returning({ points: playersTable.points });
+  return updated?.points ?? 0;
+}
+
+export async function spendPoints(guildId: string, userId: string, amount: number): Promise<{ success: boolean; balance: number }> {
+  const player = await getPlayer(guildId, userId);
+  if ((player.points ?? 0) < amount) {
+    return { success: false, balance: player.points ?? 0 };
+  }
+  const [updated] = await db.update(playersTable)
+    .set({
+      points: sql`${playersTable.points} - ${amount}`,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(playersTable.guildId, guildId), eq(playersTable.userId, userId)))
+    .returning({ points: playersTable.points });
+  return { success: true, balance: updated?.points ?? 0 };
+}
+
+export async function recordGameResult(guildId: string, userId: string, game: string, won: boolean) {
+  await db.update(playersTable)
+    .set({
+      totalGames: sql`${playersTable.totalGames} + 1`,
+      totalWins: won ? sql`${playersTable.totalWins} + 1` : playersTable.totalWins,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(playersTable.guildId, guildId), eq(playersTable.userId, userId)));
+
+  const existing = await db.query.playerStatsTable.findFirst({
+    where: and(
+      eq(playerStatsTable.guildId, guildId),
+      eq(playerStatsTable.userId, userId),
+      eq(playerStatsTable.game, game),
+    ),
+  });
+
+  if (existing) {
+    await db.update(playerStatsTable)
+      .set({
+        wins: won ? sql`${playerStatsTable.wins} + 1` : playerStatsTable.wins,
+        losses: won ? playerStatsTable.losses : sql`${playerStatsTable.losses} + 1`,
+        played: sql`${playerStatsTable.played} + 1`,
+      })
+      .where(eq(playerStatsTable.id, existing.id));
+  } else {
+    await db.insert(playerStatsTable).values({
+      guildId,
+      userId,
+      game,
+      wins: won ? 1 : 0,
+      losses: won ? 0 : 1,
+      played: 1,
+    });
+  }
+}
+
+export async function getLeaderboard(guildId: string, limit = 10) {
+  return db.select()
+    .from(playersTable)
+    .where(eq(playersTable.guildId, guildId))
+    .orderBy(desc(playersTable.points))
+    .limit(limit);
+}
+
+export async function getInventory(guildId: string, userId: string) {
+  return db.select()
+    .from(playerInventoryTable)
+    .where(and(
+      eq(playerInventoryTable.guildId, guildId),
+      eq(playerInventoryTable.userId, userId),
+    ));
+}
+
+export async function addInventoryItem(guildId: string, userId: string, itemId: string, quantity = 1) {
+  const existing = await db.query.playerInventoryTable.findFirst({
+    where: and(
+      eq(playerInventoryTable.guildId, guildId),
+      eq(playerInventoryTable.userId, userId),
+      eq(playerInventoryTable.itemId, itemId),
+    ),
+  });
+  if (existing) {
+    await db.update(playerInventoryTable)
+      .set({ quantity: sql`${playerInventoryTable.quantity} + ${quantity}` })
+      .where(eq(playerInventoryTable.id, existing.id));
+  } else {
+    await db.insert(playerInventoryTable).values({ guildId, userId, itemId, quantity });
+  }
+}
+
+export async function useInventoryItem(guildId: string, userId: string, itemId: string): Promise<boolean> {
+  const existing = await db.query.playerInventoryTable.findFirst({
+    where: and(
+      eq(playerInventoryTable.guildId, guildId),
+      eq(playerInventoryTable.userId, userId),
+      eq(playerInventoryTable.itemId, itemId),
+    ),
+  });
+  if (!existing || existing.quantity <= 0) return false;
+  if (existing.quantity === 1) {
+    await db.delete(playerInventoryTable).where(eq(playerInventoryTable.id, existing.id));
+  } else {
+    await db.update(playerInventoryTable)
+      .set({ quantity: sql`${playerInventoryTable.quantity} - 1` })
+      .where(eq(playerInventoryTable.id, existing.id));
+  }
+  return true;
+}
+
+import {
+  SlashCommandBuilder, EmbedBuilder, ActionRowBuilder,
+  ButtonBuilder, ButtonStyle, ComponentType, GuildMember,
+} from "discord.js";
+import type { Command } from "../index.js";
+import { getPlayer, spendPoints, addPoints, recordGameResult } from "../../utils/points.js";
+import { COLORS, errorEmbed, winnerEmbed } from "../../utils/embeds.js";
+
+interface RouletteSession {
+  hostId: string;
+  bet: number;
+  players: { userId: string; displayName: string; bet: number }[];
+  started: boolean;
+}
+
+const sessions = new Map<string, RouletteSession>();
+
+const WHEEL_EMOJIS = ["🔴", "⚫", "🔴", "⚫", "🔴", "⚫", "🟢", "🔴", "⚫", "🔴", "⚫", "🔴"];
+
+function buildWheelDisplay(highlighted: number): string {
+  return WHEEL_EMOJIS.map((e, i) => (i === highlighted ? `**[${e}]**` : e)).join(" ");
+}
+
+function buildLobbyEmbed(session: RouletteSession, guildName: string, guildIcon?: string | null): EmbedBuilder {
+  const embed = new EmbedBuilder()
+    .setColor(COLORS.orange)
+    .setTitle("🎰 Roulette — Lobby")
+    .setDescription(`**Bet:** ${session.bet.toLocaleString()} pts per player\nPress **Join** to enter! Host presses **Spin** when ready.`)
+    .addFields({
+      name: `Players (${session.players.length})`,
+      value: session.players.length
+        ? session.players.map((p) => `• ${p.displayName}`).join("\n")
+        : "No players yet…",
+    })
+    .setTimestamp();
+  if (guildIcon) embed.setThumbnail(guildIcon);
+  return embed;
+}
+
+export const rouletteCommand: Command = {
+  data: new SlashCommandBuilder()
+    .setName("roulette")
+    .setDescription("Play Roulette with other players")
+    .addSubcommand((sub) =>
+      sub.setName("start")
+        .setDescription("Start a roulette lobby")
+        .addIntegerOption((opt) =>
+          opt.setName("bet").setDescription("Points to bet (all players pay the same)").setMinValue(10).setMaxValue(5000).setRequired(false)
+        )
+    ),
+  async execute(interaction) {
+    const sub = interaction.options.getSubcommand();
+    if (sub !== "start") return;
+
+    const guildId = interaction.guildId!;
+    const channelId = interaction.channelId;
+    const key = `${guildId}:${channelId}`;
+
+    if (sessions.has(key)) {
+      return void interaction.reply({ embeds: [errorEmbed("Game Active", "A roulette game is already running in this channel!")], ephemeral: true });
+    }
+
+    const bet = interaction.options.getInteger("bet") ?? 50;
+    const member = await interaction.guild?.members.fetch(interaction.user.id).catch(() => null);
+    const displayName = member?.displayName ?? interaction.user.username;
+
+    const player = await getPlayer(guildId, interaction.user.id, displayName);
+    if ((player.points ?? 0) < bet) {
+      return void interaction.reply({ embeds: [errorEmbed("Insufficient Points", `You need **${bet}** pts to join. You have **${player.points ?? 0}**.`)], ephemeral: true });
+    }
+
+    const session: RouletteSession = {
+      hostId: interaction.user.id,
+      bet,
+      players: [{ userId: interaction.user.id, displayName, bet }],
+      started: false,
+    };
+    sessions.set(key, session);
+
+    const guildIcon = interaction.guild?.iconURL({ size: 256 });
+
+    const joinBtn = new ButtonBuilder().setCustomId("roulette:join").setLabel("🎰 Join").setStyle(ButtonStyle.Primary);
+    const spinBtn = new ButtonBuilder().setCustomId("roulette:spin").setLabel("🌀 Spin!").setStyle(ButtonStyle.Success);
+    const cancelBtn = new ButtonBuilder().setCustomId("roulette:cancel").setLabel("❌ Cancel").setStyle(ButtonStyle.Danger);
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(joinBtn, spinBtn, cancelBtn);
+
+    await interaction.deferReply();
+    const msg = await interaction.editReply({
+      embeds: [buildLobbyEmbed(session, interaction.guild?.name ?? "Server", guildIcon)],
+      components: [row],
+    });
+
+    const collector = msg.createMessageComponentCollector({ componentType: ComponentType.Button, time: 120000 });
+
+    collector.on("collect", async (btn) => {
+      const userId = btn.user.id;
+      const btnMember = btn.member as GuildMember | null;
+      const btnName = btnMember?.displayName ?? btn.user.username;
+
+      if (btn.customId === "roulette:join") {
+        if (session.players.find((p) => p.userId === userId)) {
+          return void btn.reply({ content: "You're already in!", ephemeral: true });
+        }
+        const p = await getPlayer(guildId, userId, btnName);
+        if ((p.points ?? 0) < bet) {
+          return void btn.reply({ embeds: [errorEmbed("Insufficient Points", `You need **${bet}** pts to join.`)], ephemeral: true });
+        }
+        session.players.push({ userId, displayName: btnName, bet });
+        await btn.update({
+          embeds: [buildLobbyEmbed(session, interaction.guild?.name ?? "Server", guildIcon)],
+          components: [row],
+        });
+      }
+
+      if (btn.customId === "roulette:cancel") {
+        if (userId !== session.hostId) {
+          return void btn.reply({ content: "Only the host can cancel.", ephemeral: true });
+        }
+        collector.stop("cancelled");
+        sessions.delete(key);
+        await btn.update({ embeds: [errorEmbed("Roulette Cancelled", "The game was cancelled.")], components: [] });
+      }
+
+      if (btn.customId === "roulette:spin") {
+        if (userId !== session.hostId) {
+          return void btn.reply({ content: "Only the host can spin!", ephemeral: true });
+        }
+        if (session.players.length < 2) {
+          return void btn.reply({ embeds: [errorEmbed("Not Enough Players", "Need at least 2 players to spin!")], ephemeral: true });
+        }
+
+        collector.stop("spin");
+        session.started = true;
+
+        for (const p of session.players) {
+          await spendPoints(guildId, p.userId, p.bet);
+        }
+
+        const totalPrize = session.players.reduce((s, p) => s + p.bet, 0);
+
+        await btn.update({ embeds: [
+          new EmbedBuilder().setColor(COLORS.orange).setTitle("🎰 Spinning the Wheel...").setDescription("Get ready...").setTimestamp(),
+        ], components: [] });
+
+        let pos = 0;
+        let delay = 100;
+        const spinSteps = 25;
+
+        for (let i = 0; i < spinSteps; i++) {
+          pos = (pos + 1) % WHEEL_EMOJIS.length;
+          const embed = new EmbedBuilder()
+            .setColor(COLORS.orange)
+            .setTitle("🎰 Roulette Spinning!")
+            .setDescription(buildWheelDisplay(pos))
+            .addFields({ name: "Players", value: session.players.map((p) => p.displayName).join(", ") })
+            .setTimestamp();
+
+          await msg.edit({ embeds: [embed] });
+          await new Promise((r) => setTimeout(r, delay));
+          delay = Math.min(delay + 30, 500);
+        }
+
+        const winnerIdx = Math.floor(Math.random() * session.players.length);
+        const winner = session.players[winnerIdx]!;
+
+        await addPoints(guildId, winner.userId, totalPrize);
+
+        for (const p of session.players) {
+          await recordGameResult(guildId, p.userId, "Roulette", p.userId === winner.userId);
+        }
+
+        sessions.delete(key);
+
+        const finalEmbed = new EmbedBuilder()
+          .setColor(COLORS.gold)
+          .setTitle("🎰 Roulette — Results!")
+          .setDescription(`The wheel has spoken!\n\n🏆 **${winner.displayName}** wins **${totalPrize.toLocaleString()} pts**!`)
+          .addFields({
+            name: "All Players",
+            value: session.players.map((p) =>
+              p.userId === winner.userId ? `🥇 **${p.displayName}** ← WINNER` : `• ${p.displayName}`
+            ).join("\n"),
+          })
+          .setTimestamp();
+
+        if (guildIcon) finalEmbed.setThumbnail(guildIcon);
+        await msg.edit({ embeds: [finalEmbed], components: [] });
+      }
+    });
+
+    collector.on("end", (_, reason) => {
+      if (reason === "time") {
+        sessions.delete(key);
+        msg.edit({ embeds: [errorEmbed("Roulette Expired", "The lobby expired.")], components: [] }).catch(() => {});
+      }
+    });
+  },
+};
+
+import {
+  SlashCommandBuilder, EmbedBuilder, ActionRowBuilder,
+  ButtonBuilder, ButtonStyle, ComponentType, StringSelectMenuBuilder, StringSelectMenuInteraction, GuildMember,
+} from "discord.js";
+import type { Command } from "../index.js";
+import { getPlayer, addPoints, recordGameResult } from "../../utils/points.js";
+import { COLORS, errorEmbed } from "../../utils/embeds.js";
+
+type Role = "Mafia" | "Detective" | "Doctor" | "Villager";
+
+interface MafiaPlayer {
+  userId: string;
+  displayName: string;
+  role: Role;
+  alive: boolean;
+}
+
+interface MafiaSession {
+  hostId: string;
+  players: MafiaPlayer[];
+  phase: "lobby" | "night" | "day";
+  round: number;
+  mafiaKill?: string;
+  doctorSave?: string;
+  votes: Map<string, string>;
+  detectiveResult?: string;
+}
+
+const sessions = new Map<string, MafiaSession>();
+
+function assignRoles(count: number): Role[] {
+  const roles: Role[] = [];
+  const mafiaCount = Math.max(1, Math.floor(count / 4));
+  for (let i = 0; i < mafiaCount; i++) roles.push("Mafia");
+  if (count >= 5) roles.push("Detective");
+  if (count >= 6) roles.push("Doctor");
+  while (roles.length < count) roles.push("Villager");
+  return roles.sort(() => Math.random() - 0.5);
+}
+
+function checkWin(session: MafiaSession): "mafia" | "town" | null {
+  const alive = session.players.filter((p) => p.alive);
+  const aliveMafia = alive.filter((p) => p.role === "Mafia");
+  const aliveTown = alive.filter((p) => p.role !== "Mafia");
+  if (aliveMafia.length === 0) return "town";
+  if (aliveMafia.length >= aliveTown.length) return "mafia";
+  return null;
+}
+
+export const mafiaCommand: Command = {
+  data: new SlashCommandBuilder()
+    .setName("mafia")
+    .setDescription("Play Mafia — social deduction game")
+    .addSubcommand((sub) => sub.setName("start").setDescription("Start a Mafia lobby")),
+  async execute(interaction) {
+    const guildId = interaction.guildId!;
+    const channelId = interaction.channelId;
+    const key = `${guildId}:${channelId}`;
+
+    if (sessions.has(key)) {
+      return void interaction.reply({ embeds: [errorEmbed("Game Active", "A Mafia game is already running!")], ephemeral: true });
+    }
+
+    const member = await interaction.guild?.members.fetch(interaction.user.id).catch(() => null);
+    const displayName = member?.displayName ?? interaction.user.username;
+    await getPlayer(guildId, interaction.user.id, displayName);
+
+    const session: MafiaSession = {
+      hostId: interaction.user.id,
+      players: [{ userId: interaction.user.id, displayName, role: "Villager", alive: true }],
+      phase: "lobby",
+      round: 0,
+      votes: new Map(),
+    };
+    sessions.set(key, session);
+
+    const buildLobbyEmbed = () => new EmbedBuilder()
+      .setColor(COLORS.purple)
+      .setTitle("🕵️ Mafia — Lobby")
+      .setDescription(`Join the game! Need **5-12 players**.\nHost clicks **Start** when ready.\n\n**Roles:** Mafia, Detective, Doctor, Villager`)
+      .addFields({ name: `Players (${session.players.length})`, value: session.players.map((p) => `• ${p.displayName}`).join("\n") || "None" })
+      .setTimestamp();
+
+    const joinBtn = new ButtonBuilder().setCustomId("mafia:join").setLabel("🤝 Join").setStyle(ButtonStyle.Primary);
+    const startBtn = new ButtonBuilder().setCustomId("mafia:start").setLabel("▶️ Start").setStyle(ButtonStyle.Success);
+    const cancelBtn = new ButtonBuilder().setCustomId("mafia:cancel").setLabel("❌ Cancel").setStyle(ButtonStyle.Danger);
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(joinBtn, startBtn, cancelBtn);
+
+    await interaction.deferReply();
+    const msg = await interaction.editReply({ embeds: [buildLobbyEmbed()], components: [row] });
+
+    const collector = msg.createMessageComponentCollector({ componentType: ComponentType.Button, time: 300000 });
+
+    collector.on("collect", async (btn) => {
+      const userId = btn.user.id;
+      const btnMember = btn.member as GuildMember | null;
+      const btnName = btnMember?.displayName ?? btn.user.username;
+
+      if (btn.customId === "mafia:join") {
+        if (session.players.find((p) => p.userId === userId)) {
+          return void btn.reply({ content: "You already joined!", ephemeral: true });
+        }
+        if (session.players.length >= 12) {
+          return void btn.reply({ content: "Game is full (max 12)!", ephemeral: true });
+        }
+        await getPlayer(guildId, userId, btnName);
+        session.players.push({ userId, displayName: btnName, role: "Villager", alive: true });
+        await btn.update({ embeds: [buildLobbyEmbed()], components: [row] });
+      }
+
+      if (btn.customId === "mafia:cancel") {
+        if (userId !== session.hostId) return void btn.reply({ content: "Only the host can cancel.", ephemeral: true });
+        collector.stop("cancelled");
+        sessions.delete(key);
+        await btn.update({ embeds: [errorEmbed("Mafia Cancelled", "Game cancelled.")], components: [] });
+      }
+
+      if (btn.customId === "mafia:start") {
+        if (userId !== session.hostId) return void btn.reply({ content: "Only the host can start.", ephemeral: true });
+        if (session.players.length < 4) return void btn.reply({ content: "Need at least 4 players!", ephemeral: true });
+
+        collector.stop("started");
+        const roles = assignRoles(session.players.length);
+        session.players.forEach((p, i) => { p.role = roles[i]!; });
+
+        for (const p of session.players) {
+          const roleEmojis: Record<Role, string> = { Mafia: "🔪", Detective: "🔍", Doctor: "💊", Villager: "🏘️" };
+          const user = await interaction.client.users.fetch(p.userId).catch(() => null);
+          if (user) {
+            await user.send({
+              embeds: [new EmbedBuilder()
+                .setColor(p.role === "Mafia" ? COLORS.danger : COLORS.success)
+                .setTitle(`${roleEmojis[p.role]} Your role: ${p.role}`)
+                .setDescription(p.role === "Mafia"
+                  ? `You are **Mafia**! Work with your team to eliminate the town.`
+                  : p.role === "Detective"
+                    ? `You are the **Detective**! Each night, investigate a player to learn their role.`
+                    : p.role === "Doctor"
+                      ? `You are the **Doctor**! Each night, save one player from elimination.`
+                      : `You are a **Villager**! Find and eliminate all Mafia members.`
+                )],
+            }).catch(() => {});
+          }
+        }
+
+        await btn.update({
+          embeds: [new EmbedBuilder()
+            .setColor(COLORS.purple)
+            .setTitle("🌙 Night Phase — Round 1")
+            .setDescription("Roles have been sent in DMs!\n\n**Mafia**, **Detective**, and **Doctor** — check your DMs to take your night actions.\n\nDay phase begins in **30 seconds**.")
+            .addFields({ name: "Players Alive", value: session.players.map((p) => `• ${p.displayName}`).join("\n") })
+            .setTimestamp()],
+          components: [],
+        });
+
+        session.phase = "night";
+        session.round = 1;
+
+        await runNightPhase(interaction, msg, session, guildId, key);
+      }
+    });
+  },
+};
+
+async function runNightPhase(interaction: any, msg: any, session: MafiaSession, guildId: string, key: string) {
+  await new Promise((r) => setTimeout(r, 30000));
+
+  const killed = session.mafiaKill;
+  const saved = session.doctorSave;
+
+  let eliminatedName: string | null = null;
+  if (killed && killed !== saved) {
+    const target = session.players.find((p) => p.userId === killed);
+    if (target) {
+      target.alive = false;
+      eliminatedName = target.displayName;
+    }
+  }
+
+  session.mafiaKill = undefined;
+  session.doctorSave = undefined;
+  session.votes = new Map();
+
+  const winner = checkWin(session);
+  if (winner) return endGame(msg, session, winner, guildId, key);
+
+  const alivePlayers = session.players.filter((p) => p.alive);
+  const dayEmbed = new EmbedBuilder()
+    .setColor(COLORS.warning)
+    .setTitle(`☀️ Day Phase — Round ${session.round}`)
+    .setDescription(eliminatedName
+      ? `**${eliminatedName}** was eliminated during the night!\n\nDiscuss and vote to eliminate a Mafia member.`
+      : `Nobody was eliminated last night! Discuss and vote.`
+    )
+    .addFields({
+      name: `Players Alive (${alivePlayers.length})`,
+      value: alivePlayers.map((p) => `• ${p.displayName}`).join("\n"),
+    })
+    .setFooter({ text: "Vote using the buttons below! Voting ends in 60 seconds." })
+    .setTimestamp();
+
+  const voteRows: ActionRowBuilder<ButtonBuilder>[] = [];
+  let currentRow = new ActionRowBuilder<ButtonBuilder>();
+  alivePlayers.forEach((p, i) => {
+    if (i > 0 && i % 5 === 0) { voteRows.push(currentRow); currentRow = new ActionRowBuilder<ButtonBuilder>(); }
+    currentRow.addComponents(new ButtonBuilder().setCustomId(`mafia_vote:${p.userId}`).setLabel(p.displayName).setStyle(ButtonStyle.Secondary));
+  });
+  voteRows.push(currentRow);
+
+  await msg.edit({ embeds: [dayEmbed], components: voteRows });
+
+  const collector = msg.createMessageComponentCollector({ componentType: ComponentType.Button, time: 60000 });
+  const voteMap = new Map<string, string>();
+
+  collector.on("collect", async (btn: any) => {
+    const voter = btn.user.id;
+    const inGame = session.players.find((p) => p.userId === voter && p.alive);
+    if (!inGame) return void btn.reply({ content: "You are not in this game.", ephemeral: true });
+    const targetId = btn.customId.replace("mafia_vote:", "");
+    voteMap.set(voter, targetId);
+    await btn.reply({ content: `You voted to eliminate ${session.players.find((p) => p.userId === targetId)?.displayName ?? "someone"}.`, ephemeral: true });
+  });
+
+  collector.on("end", async () => {
+    const tally = new Map<string, number>();
+    for (const [, target] of voteMap) {
+      tally.set(target, (tally.get(target) ?? 0) + 1);
+    }
+
+    const sorted = [...tally.entries()].sort((a, b) => b[1] - a[1]);
+    const elimId = sorted[0]?.[0];
+    const elimPlayer = session.players.find((p) => p.userId === elimId);
+
+    if (elimPlayer) {
+      elimPlayer.alive = false;
+    }
+
+    const winner2 = checkWin(session);
+    if (winner2) return endGame(msg, session, winner2, guildId, key);
+
+    session.round++;
+    session.phase = "night";
+
+    const nightEmbed = new EmbedBuilder()
+      .setColor(COLORS.purple)
+      .setTitle(`🌙 Night Phase — Round ${session.round}`)
+      .setDescription(elimPlayer
+        ? `**${elimPlayer.displayName}** was eliminated! (Role: **${elimPlayer.role}**)\n\nNight falls... Mafia, Detective, and Doctor take their actions.`
+        : "No one was eliminated. Night falls..."
+      )
+      .addFields({ name: "Players Alive", value: session.players.filter((p) => p.alive).map((p) => `• ${p.displayName}`).join("\n") || "Nobody" })
+      .setTimestamp();
+
+    await msg.edit({ embeds: [nightEmbed], components: [] });
+    await runNightPhase(interaction, msg, session, guildId, key);
+  });
+}
+
+async function endGame(msg: any, session: MafiaSession, winner: "mafia" | "town", guildId: string, key: string) {
+  const sessions_local = sessions;
+  sessions_local.delete(key);
+
+  const mafia = session.players.filter((p) => p.role === "Mafia");
+  const town = session.players.filter((p) => p.role !== "Mafia");
+
+  const prize = winner === "town" ? 150 : 200;
+
+  for (const p of (winner === "town" ? town : mafia)) {
+    await addPoints(guildId, p.userId, prize);
+    await recordGameResult(guildId, p.userId, "Mafia", true);
+  }
+  for (const p of (winner === "town" ? mafia : town)) {
+    await recordGameResult(guildId, p.userId, "Mafia", false);
+  }
+
+  const embed = new EmbedBuilder()
+    .setColor(winner === "town" ? COLORS.success : COLORS.danger)
+    .setTitle(winner === "town" ? "☀️ Town Wins!" : "🔪 Mafia Wins!")
+    .setDescription(winner === "town"
+      ? `The town successfully eliminated all Mafia members!\n💰 **Town players earn ${prize} pts each!**`
+      : `The Mafia has taken over the town!\n💰 **Mafia players earn ${prize} pts each!**`
+    )
+    .addFields(
+      { name: "🔪 Mafia", value: mafia.map((p) => `• ${p.displayName} ${p.alive ? "✅" : "💀"}`).join("\n") || "None", inline: true },
+      { name: "🏘️ Town", value: town.map((p) => `• ${p.displayName} (${p.role}) ${p.alive ? "✅" : "💀"}`).join("\n") || "None", inline: true },
+    )
+    .setTimestamp();
+
+  await msg.edit({ embeds: [embed], components: [] }).catch(() => {});
+}
+
+import {
+  SlashCommandBuilder, EmbedBuilder, ActionRowBuilder,
+  ButtonBuilder, ButtonStyle, ComponentType,
+} from "discord.js";
+import type { Command } from "../index.js";
+import { getPlayer, addPoints, recordGameResult } from "../../utils/points.js";
+import { COLORS, errorEmbed } from "../../utils/embeds.js";
+
+type Cell = "X" | "O" | null;
+
+interface TicTacToeSession {
+  board: Cell[];
+  turn: "X" | "O";
+  players: { X: { id: string; name: string }; O: { id: string; name: string } };
+}
+
+const sessions = new Map<string, TicTacToeSession>();
+
+const WIN_CONDITIONS = [
+  [0, 1, 2], [3, 4, 5], [6, 7, 8],
+  [0, 3, 6], [1, 4, 7], [2, 5, 8],
+  [0, 4, 8], [2, 4, 6],
+];
+
+function checkWinner(board: Cell[]): Cell {
+  for (const [a, b, c] of WIN_CONDITIONS) {
+    if (board[a] && board[a] === board[b] && board[a] === board[c]) return board[a]!;
+  }
+  return null;
+}
+
+function buildBoard(session: TicTacToeSession, disabled = false): ActionRowBuilder<ButtonBuilder>[] {
+  const rows: ActionRowBuilder<ButtonBuilder>[] = [];
+  for (let r = 0; r < 3; r++) {
+    const row = new ActionRowBuilder<ButtonBuilder>();
+    for (let c = 0; c < 3; c++) {
+      const idx = r * 3 + c;
+      const cell = session.board[idx];
+      const btn = new ButtonBuilder()
+        .setCustomId(`ttt:${idx}`)
+        .setStyle(cell === "X" ? ButtonStyle.Danger : cell === "O" ? ButtonStyle.Primary : ButtonStyle.Secondary)
+        .setLabel(cell ?? "·")
+        .setDisabled(!!cell || disabled);
+      row.addComponents(btn);
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+export const tictactoeCommand: Command = {
+  data: new SlashCommandBuilder()
+    .setName("tictactoe")
+    .setDescription("Challenge someone to Tic Tac Toe")
+    .addUserOption((opt) => opt.setName("opponent").setDescription("Who to challenge").setRequired(true)),
+  async execute(interaction) {
+    const opponent = interaction.options.getUser("opponent", true);
+    if (opponent.bot || opponent.id === interaction.user.id) {
+      return void interaction.reply({ embeds: [errorEmbed("Invalid Opponent", "Choose a real player to challenge!")], ephemeral: true });
+    }
+
+    const guildId = interaction.guildId!;
+    const key = `${guildId}:${interaction.user.id}:${opponent.id}`;
+
+    const xMember = await interaction.guild?.members.fetch(interaction.user.id).catch(() => null);
+    const oMember = await interaction.guild?.members.fetch(opponent.id).catch(() => null);
+    const xName = xMember?.displayName ?? interaction.user.username;
+    const oName = oMember?.displayName ?? opponent.username;
+
+    await getPlayer(guildId, interaction.user.id, xName);
+    await getPlayer(guildId, opponent.id, oName);
+
+    const session: TicTacToeSession = {
+      board: Array(9).fill(null),
+      turn: "X",
+      players: { X: { id: interaction.user.id, name: xName }, O: { id: opponent.id, name: oName } },
+    };
+    sessions.set(key, session);
+
+    const buildEmbed = (result?: string) => new EmbedBuilder()
+      .setColor(result ? COLORS.gold : COLORS.primary)
+      .setTitle("❌⭕ Tic Tac Toe")
+      .setDescription(result ?? `${session.turn === "X" ? "❌" : "⭕"} **${session.players[session.turn].name}**'s turn`)
+      .addFields(
+        { name: "❌", value: xName, inline: true },
+        { name: "⭕", value: oName, inline: true },
+      )
+      .setTimestamp();
+
+    await interaction.deferReply();
+    const msg = await interaction.editReply({
+      content: `<@${opponent.id}> you've been challenged!`,
+      embeds: [buildEmbed()],
+      components: buildBoard(session),
+    });
+
+    const collector = msg.createMessageComponentCollector({ componentType: ComponentType.Button, time: 300000 });
+
+    collector.on("collect", async (btn) => {
+      const currentPlayer = session.players[session.turn];
+      if (btn.user.id !== currentPlayer.id) {
+        return void btn.reply({ content: "It's not your turn!", ephemeral: true });
+      }
+
+      const idx = parseInt(btn.customId.split(":")[1]!);
+      if (session.board[idx]) {
+        return void btn.reply({ content: "That cell is taken!", ephemeral: true });
+      }
+
+      session.board[idx] = session.turn;
+
+      const winner = checkWinner(session.board);
+      const isDraw = !winner && session.board.every(Boolean);
+
+      if (winner) {
+        collector.stop();
+        sessions.delete(key);
+        const winnerPlayer = session.players[winner];
+        await recordGameResult(guildId, winnerPlayer.id, "Tic Tac Toe", true);
+        const loserPlayer = session.players[winner === "X" ? "O" : "X"];
+        await recordGameResult(guildId, loserPlayer.id, "Tic Tac Toe", false);
+        await addPoints(guildId, winnerPlayer.id, 100);
+        await btn.update({
+          embeds: [buildEmbed(`🏆 **${winnerPlayer.name}** wins! (+100 pts)`)],
+          components: buildBoard(session, true),
+        });
+      } else if (isDraw) {
+        collector.stop();
+        sessions.delete(key);
+        await btn.update({
+          embeds: [buildEmbed("🤝 It's a draw!")],
+          components: buildBoard(session, true),
+        });
+      } else {
+        session.turn = session.turn === "X" ? "O" : "X";
+        await btn.update({ embeds: [buildEmbed()], components: buildBoard(session) });
+      }
+    });
+
+    collector.on("end", (_, reason) => {
+      if (reason === "time") {
+        sessions.delete(key);
+        msg.edit({ embeds: [errorEmbed("Game Expired", "The game timed out.")], components: [] }).catch(() => {});
+      }
+    });
+  },
+};
+
+import {
+  SlashCommandBuilder, EmbedBuilder, ActionRowBuilder,
+  ButtonBuilder, ButtonStyle, ComponentType, GuildMember,
+} from "discord.js";
+import type { Command } from "../index.js";
+import { getPlayer, addPoints, spendPoints, recordGameResult } from "../../utils/points.js";
+import { COLORS, errorEmbed } from "../../utils/embeds.js";
+
+interface BombSession {
+  players: { userId: string; displayName: string }[];
+  currentHolder: number;
+  explodeAt: number;
+  hostId: string;
+  started: boolean;
+}
+
+const sessions = new Map<string, BombSession>();
+
+export const bombCommand: Command = {
+  data: new SlashCommandBuilder()
+    .setName("bomb")
+    .setDescription("Hot potato — pass the bomb before it explodes!")
+    .addSubcommand((sub) => sub.setName("start").setDescription("Start a Bomb game")),
+  async execute(interaction) {
+    const guildId = interaction.guildId!;
+    const channelId = interaction.channelId;
+    const key = `${guildId}:${channelId}`;
+
+    if (sessions.has(key)) {
+      return void interaction.reply({ embeds: [errorEmbed("Game Active", "A Bomb game is already running!")], ephemeral: true });
+    }
+
+    const member = await interaction.guild?.members.fetch(interaction.user.id).catch(() => null);
+    const displayName = member?.displayName ?? interaction.user.username;
+    await getPlayer(guildId, interaction.user.id, displayName);
+
+    const session: BombSession = {
+      players: [{ userId: interaction.user.id, displayName }],
+      currentHolder: 0,
+      explodeAt: 0,
+      hostId: interaction.user.id,
+      started: false,
+    };
+    sessions.set(key, session);
+
+    const buildLobbyEmbed = () => new EmbedBuilder()
+      .setColor(COLORS.danger)
+      .setTitle("💣 Bomb — Hot Potato")
+      .setDescription("Join the game! The bomb will be passed randomly. Don't hold it when it explodes!\n\nEach round you lose **50 pts** if you blow up.")
+      .addFields({ name: `Players (${session.players.length})`, value: session.players.map((p) => `• ${p.displayName}`).join("\n") })
+      .setTimestamp();
+
+    const joinBtn = new ButtonBuilder().setCustomId("bomb:join").setLabel("💣 Join").setStyle(ButtonStyle.Danger);
+    const startBtn = new ButtonBuilder().setCustomId("bomb:start").setLabel("▶️ Start").setStyle(ButtonStyle.Success);
+    const cancelBtn = new ButtonBuilder().setCustomId("bomb:cancel").setLabel("❌ Cancel").setStyle(ButtonStyle.Secondary);
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(joinBtn, startBtn, cancelBtn);
+
+    await interaction.deferReply();
+    const msg = await interaction.editReply({ embeds: [buildLobbyEmbed()], components: [row] });
+
+    const collector = msg.createMessageComponentCollector({ componentType: ComponentType.Button, time: 120000 });
+
+    collector.on("collect", async (btn) => {
+      const userId = btn.user.id;
+      const btnMember = btn.member as GuildMember | null;
+      const btnName = btnMember?.displayName ?? btn.user.username;
+
+      if (btn.customId === "bomb:join") {
+        if (session.players.find((p) => p.userId === userId)) {
+          return void btn.reply({ content: "Already joined!", ephemeral: true });
+        }
+        if (session.players.length >= 10) {
+          return void btn.reply({ content: "Game is full!", ephemeral: true });
+        }
+        await getPlayer(guildId, userId, btnName);
+        session.players.push({ userId, displayName: btnName });
+        await btn.update({ embeds: [buildLobbyEmbed()], components: [row] });
+      }
+
+      if (btn.customId === "bomb:cancel") {
+        if (userId !== session.hostId) return void btn.reply({ content: "Only the host can cancel.", ephemeral: true });
+        collector.stop("cancelled");
+        sessions.delete(key);
+        await btn.update({ embeds: [errorEmbed("Bomb Cancelled", "Game cancelled.")], components: [] });
+      }
+
+      if (btn.customId === "bomb:start") {
+        if (userId !== session.hostId) return void btn.reply({ content: "Only the host can start!", ephemeral: true });
+        if (session.players.length < 2) return void btn.reply({ content: "Need at least 2 players!", ephemeral: true });
+
+        collector.stop("started");
+        session.started = true;
+        session.currentHolder = Math.floor(Math.random() * session.players.length);
+
+        await runBombRound(interaction, msg, session, guildId, key, btn);
+      }
+    });
+
+    collector.on("end", (_, reason) => {
+      if (reason === "time") {
+        sessions.delete(key);
+        msg.edit({ embeds: [errorEmbed("Bomb Expired", "The lobby expired.")], components: [] }).catch(() => {});
+      }
+    });
+  },
+};
+
+async function runBombRound(interaction: any, msg: any, session: BombSession, guildId: string, key: string, btn?: any) {
+  const timeLimit = Math.floor(Math.random() * 20000) + 10000;
+  session.explodeAt = Date.now() + timeLimit;
+
+  const holder = session.players[session.currentHolder]!;
+
+  const buildBombEmbed = (timeLeft: number) => new EmbedBuilder()
+    .setColor(COLORS.danger)
+    .setTitle("💣 The Bomb is Ticking!")
+    .setDescription(`**${holder.displayName}** is holding the bomb!\n\n⏰ Time left: **${Math.ceil(timeLeft / 1000)}s**\n\nPress **PASS** to throw the bomb to someone else!`)
+    .addFields({ name: "Players", value: session.players.map((p, i) => `${i === session.currentHolder ? "💣 " : "• "}${p.displayName}`).join("\n") })
+    .setTimestamp();
+
+  const passBtn = new ButtonBuilder().setCustomId("bomb:pass").setLabel("💣 PASS!").setStyle(ButtonStyle.Danger);
+  const passRow = new ActionRowBuilder<ButtonBuilder>().addComponents(passBtn);
+
+  const updateFn = btn
+    ? (d: any) => btn.update(d)
+    : (d: any) => msg.edit(d);
+
+  let timeLeft = timeLimit;
+  await updateFn({ embeds: [buildBombEmbed(timeLeft)], components: [passRow] });
+
+  const passCollector = msg.createMessageComponentCollector({ componentType: ComponentType.Button, time: timeLimit });
+  let exploded = false;
+
+  const interval = setInterval(async () => {
+    timeLeft = Math.max(0, session.explodeAt - Date.now());
+    if (timeLeft <= 0) {
+      clearInterval(interval);
+      return;
+    }
+    const currentHolder2 = session.players[session.currentHolder]!;
+    await msg.edit({ embeds: [
+      new EmbedBuilder()
+        .setColor(COLORS.danger)
+        .setTitle("💣 The Bomb is Ticking!")
+        .setDescription(`**${currentHolder2.displayName}** is holding the bomb!\n\n⏰ Time left: **${Math.ceil(timeLeft / 1000)}s**\n\nPress **PASS** to throw the bomb!`)
+        .addFields({ name: "Players", value: session.players.map((p, i) => `${i === session.currentHolder ? "💣 " : "• "}${p.displayName}`).join("\n") })
+        .setTimestamp(),
+    ], components: [passRow] }).catch(() => {});
+  }, 3000);
+
+  passCollector.on("collect", async (passBtn2: any) => {
+    const holderId = session.players[session.currentHolder]!.userId;
+    if (passBtn2.user.id !== holderId) {
+      return void passBtn2.reply({ content: "You're not holding the bomb!", ephemeral: true });
+    }
+    let newIdx;
+    do { newIdx = Math.floor(Math.random() * session.players.length); }
+    while (newIdx === session.currentHolder);
+    session.currentHolder = newIdx;
+    await passBtn2.reply({ content: `You passed the bomb to **${session.players[newIdx]!.displayName}**! 💣`, ephemeral: true });
+  });
+
+  passCollector.on("end", async (_col: unknown, reason: string) => {
+    if (exploded) return;
+    exploded = true;
+    clearInterval(interval);
+
+    const victim = session.players[session.currentHolder]!;
+    await spendPoints(guildId, victim.userId, 50);
+    await recordGameResult(guildId, victim.userId, "Bomb", false);
+    for (const p of session.players) {
+      if (p.userId !== victim.userId) {
+        await addPoints(guildId, p.userId, 30);
+        await recordGameResult(guildId, p.userId, "Bomb", true);
+      }
+    }
+
+    sessions.delete(key);
+    await msg.edit({
+      embeds: [new EmbedBuilder()
+        .setColor(COLORS.danger)
+        .setTitle("💥 BOOM!")
+        .setDescription(`The bomb exploded in **${victim.displayName}**'s hands!\n\n💸 **${victim.displayName}** loses **50 pts**!\n✅ Everyone el **...**
+
+_This response is too long to display in full._
